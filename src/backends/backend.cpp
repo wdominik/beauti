@@ -9,6 +9,9 @@
 #include <format>
 #include <mutex>
 #include <stdexcept>
+#if defined(__linux__)
+#include <dlfcn.h>
+#endif
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -18,6 +21,9 @@
 #ifndef BEAUTI_ENABLE_TENSORRT
 #define BEAUTI_ENABLE_TENSORRT 0
 #endif
+#ifndef BEAUTI_ENABLE_CUDA
+#define BEAUTI_ENABLE_CUDA 0
+#endif
 #if defined(_WIN32) && BEAUTI_ENABLE_TENSORRT
 #include <windows.h>
 #include "beauti-tensorrt.h"
@@ -25,6 +31,9 @@
 namespace beauti {
 namespace {
 constexpr const char *kTensorRTProvider = "NvTensorRTRTXExecutionProvider";
+constexpr const char *kCUDAProviderLibrary = "libonnxruntime_providers_cuda.so";
+constexpr const char *kSharedProviderLibrary = "libonnxruntime_providers_shared.so";
+constexpr const char *kLinuxRuntimeDirectory = "beauti-runtime";
 constexpr const char *kRuntimeFileProblem = "NVIDIA runtime file ";
 void check(const OrtApi *api, OrtStatus *status)
 {
@@ -100,9 +109,53 @@ std::string probe_nvidia()
 }
 #endif
 
+#if defined(__linux__) && BEAUTI_ENABLE_CUDA
+std::filesystem::path module_directory()
+{
+	Dl_info info{};
+	if (!dladdr(reinterpret_cast<const void *>(&module_directory), &info) || !info.dli_fname)
+		throw std::runtime_error("Could not resolve the Beauti module path");
+	return std::filesystem::path(info.dli_fname).parent_path();
+}
+
+std::string probe_cuda()
+{
+	const auto directory = module_directory() / kLinuxRuntimeDirectory;
+	const auto shared = directory / kSharedProviderLibrary;
+	const auto provider = directory / kCUDAProviderLibrary;
+	if (!std::filesystem::is_regular_file(shared))
+		return std::format("{}{} is missing; see the installation guide", kRuntimeFileProblem,
+				   shared.filename().string());
+	if (!std::filesystem::is_regular_file(provider))
+		return std::format("{}{} is missing; see the installation guide", kRuntimeFileProblem,
+				   provider.filename().string());
+	// The CUDA provider imports Provider_GetHost from ORT's shared provider shim. Keep both
+	// handles alive for the module lifetime, matching ORT's own provider loading sequence.
+	static void *shared_handle = nullptr;
+	if (!shared_handle)
+		shared_handle = dlopen(shared.c_str(), RTLD_NOW | RTLD_GLOBAL);
+	if (!shared_handle) {
+		const char *error = dlerror();
+		return std::format("{}{} could not be loaded ({})", kRuntimeFileProblem,
+				   shared.filename().string(), error ? error : "unknown loader error");
+	}
+	static void *provider_handle = nullptr;
+	if (!provider_handle)
+		provider_handle = dlopen(provider.c_str(), RTLD_NOW | RTLD_LOCAL);
+	if (!provider_handle) {
+		const char *error = dlerror();
+		return std::format("{}{} could not be loaded ({})", kRuntimeFileProblem,
+				   provider.filename().string(), error ? error : "unknown loader error");
+	}
+	return "";
+}
+#endif
+
 std::string probe_accelerator()
 {
-#if defined(_WIN32) && BEAUTI_ENABLE_TENSORRT
+#if defined(__linux__) && BEAUTI_ENABLE_CUDA
+	return probe_cuda();
+#elif defined(_WIN32) && BEAUTI_ENABLE_TENSORRT
 	return probe_nvidia();
 #elif defined(__APPLE__)
 	return ""; // Core AI ships with macOS 27, the minimum version, on every Apple silicon Mac
@@ -157,10 +210,12 @@ struct ProviderState {
 	~ProviderState()
 	{
 		// Owning engines destroy sessions first. Never throw during module shutdown.
+#if defined(_WIN32) && BEAUTI_ENABLE_TENSORRT
 		if (registered) {
 			if (auto *status = api->UnregisterExecutionProviderLibrary(env.get(), kTensorRTProvider))
 				api->ReleaseStatus(status);
 		}
+#endif
 	}
 };
 
@@ -188,7 +243,8 @@ OrtEnv *ProviderEnvironment::get() const
 
 bool known_backend(uint32_t backend)
 {
-	return backend == CoreAI || backend == CPU || backend == TensorRT || backend == TensorRTFullPrecision;
+	return backend == CoreAI || backend == CPU || backend == TensorRT || backend == TensorRTFullPrecision ||
+	       backend == CUDA;
 }
 std::vector<BackendChoice> backend_choices()
 {
@@ -199,6 +255,9 @@ std::vector<BackendChoice> backend_choices()
 #if BEAUTI_ENABLE_TENSORRT
 	result.push_back({TensorRTFullPrecision, "NVIDIAFullPrecision"});
 	result.push_back({TensorRT, "NVIDIAAcceleration"});
+#endif
+#if defined(__linux__) && BEAUTI_ENABLE_CUDA
+	result.push_back({CUDA, "CUDAAcceleration"});
 #endif
 	result.push_back({CPU, "CPU"});
 	return result;
@@ -245,7 +304,7 @@ bool backend_supported(uint32_t backend)
 }
 uint32_t normalize_backend(int64_t backend)
 {
-	return backend >= 0 && backend <= TensorRTFullPrecision && known_backend(uint32_t(backend)) &&
+	return backend >= 0 && backend <= CUDA && known_backend(uint32_t(backend)) &&
 			       backend_supported(uint32_t(backend))
 		       ? uint32_t(backend)
 		       : default_backend();
@@ -314,13 +373,17 @@ ModelPlan model_plan(uint32_t backend, uint32_t quality)
 void configure_provider(const OrtApi *api, OrtEnv *env, OrtSessionOptions *options, uint32_t backend,
 			const std::string &cache)
 {
+	#if !defined(_WIN32) || !BEAUTI_ENABLE_TENSORRT
+	(void)env;
+	#endif
 	if (!backend_supported(backend))
 		throw std::runtime_error("The selected processing device is not supported by this build");
 	if (backend == CPU)
 		return;
 	std::filesystem::create_directories(utf8_path(cache));
 	if (backend == TensorRT || backend == TensorRTFullPrecision) {
-		const OrtEpDevice *const *devices = nullptr;
+#if defined(_WIN32) && BEAUTI_ENABLE_TENSORRT
+			const OrtEpDevice *const *devices = nullptr;
 		size_t count = 0;
 		check(api, api->GetEpDevices(env, &devices, &count));
 		for (size_t i = 0; i < count; ++i) {
@@ -335,6 +398,24 @@ void configure_provider(const OrtApi *api, OrtEnv *env, OrtSessionOptions *optio
 			return;
 		}
 		throw std::runtime_error("TensorRT RTX has no compatible NVIDIA device");
+#else
+		throw std::runtime_error("TensorRT RTX is not enabled in this build");
+#endif
+	}
+	if (backend == CUDA) {
+		OrtCUDAProviderOptionsV2 *cuda_options = nullptr;
+		check(api, api->CreateCUDAProviderOptions(&cuda_options));
+		try {
+			const char *keys[] = {"device_id"};
+			const char *values[] = {"0"};
+			check(api, api->UpdateCUDAProviderOptions(cuda_options, keys, values, 1));
+			check(api, api->SessionOptionsAppendExecutionProvider_CUDA_V2(options, cuda_options));
+		} catch (...) {
+			api->ReleaseCUDAProviderOptions(cuda_options);
+			throw;
+		}
+		api->ReleaseCUDAProviderOptions(cuda_options);
+		return;
 	}
 	throw std::logic_error("Core AI models do not run through ONNX Runtime");
 }

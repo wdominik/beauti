@@ -11,7 +11,11 @@ using namespace beauti;
 
 TEST_CASE("Each backend plans the retouch sizes and the shared segmenter", "[provider-policy]")
 {
-	const uint32_t backend = GENERATE(CoreAI, CPU, TensorRT, TensorRTFullPrecision);
+	const uint32_t backend = GENERATE(CoreAI, CPU, TensorRT, TensorRTFullPrecision
+#if defined(__linux__) && BEAUTI_ENABLE_CUDA
+					 , CUDA
+#endif
+	);
 	CAPTURE(backend);
 	const auto fast = model_plan(backend, 0), full = model_plan(backend, 1);
 	CHECK(fast.retouch_size == 384);
@@ -39,7 +43,7 @@ TEST_CASE("Each backend plans the retouch sizes and the shared segmenter", "[pro
 		CHECK(fast.retouch == "native/fp16-fast/skin_retouching.onnx");
 		CHECK(full.retouch == "fp16/skin_retouching.onnx");
 	}
-	if (backend == CPU || backend == TensorRTFullPrecision) {
+	if (backend == CPU || backend == TensorRTFullPrecision || backend == CUDA) {
 		CHECK(fast.retouch == "native/optimized-fast/skin_retouching.onnx");
 		CHECK(full.retouch == "optimized/skin_retouching.onnx");
 	}
@@ -58,6 +62,8 @@ TEST_CASE("The default is the build's accelerator when the machine has it, else 
 	CHECK(backend_choices().size() == 2); // Core AI and CPU
 #elif BEAUTI_ENABLE_TENSORRT
 	CHECK(backend_choices().front().id == TensorRTFullPrecision); // Full Precision on every NVIDIA GPU
+#elif defined(__linux__) && BEAUTI_ENABLE_CUDA
+	CHECK(backend_choices().front().id == CUDA);
 #else
 	CHECK(backend_choices().front().id == CPU);
 	CHECK_FALSE(accelerator_available()); // a CPU-only build has nothing to probe

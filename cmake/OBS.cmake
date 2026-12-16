@@ -20,4 +20,17 @@ elseif(WIN32)
   # Official OBS development SDK exports these targets, including all header paths.
   find_package(libobs CONFIG REQUIRED)
   find_package(obs-frontend-api CONFIG REQUIRED)
+else()
+  # Fedora installs OBS headers in /usr/include/obs and shared libraries in the
+  # normal system library path. Import them directly instead of inheriting the
+  # pkg-config C-only flags (which include -std=gnu17 and -Werror).
+  find_path(OBS_INCLUDE_DIR obs-module.h PATH_SUFFIXES obs REQUIRED)
+  find_library(OBS_LIBOBS_LIBRARY NAMES obs REQUIRED)
+  find_library(OBS_FRONTEND_LIBRARY NAMES obs-frontend-api REQUIRED)
+  add_library(OBS::libobs UNKNOWN IMPORTED)
+  set_target_properties(OBS::libobs PROPERTIES IMPORTED_LOCATION "${OBS_LIBOBS_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${OBS_INCLUDE_DIR}")
+  add_library(OBS::obs-frontend-api UNKNOWN IMPORTED)
+  set_target_properties(OBS::obs-frontend-api PROPERTIES IMPORTED_LOCATION "${OBS_FRONTEND_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${OBS_INCLUDE_DIR}")
 endif()

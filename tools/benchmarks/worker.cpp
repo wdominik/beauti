@@ -87,6 +87,8 @@ int beauti_main(int argc, char **argv)
 					backend = beauti::TensorRT;
 				else if (b == "tensorrt-fp32")
 					backend = beauti::TensorRTFullPrecision;
+				else if (b == "cuda")
+					backend = beauti::CUDA;
 				else
 					throw std::runtime_error("Unknown backend: " + b);
 			} else

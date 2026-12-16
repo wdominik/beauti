@@ -8,8 +8,14 @@
 #include <vector>
 namespace beauti {
 // Numeric IDs are persisted in OBS settings: 0 Apple (Core AI), 2 CPU, 3 and 4 the
-// NVIDIA devices. 1 is unassigned.
-enum Backend : uint32_t { CoreAI = 0, CPU = 2, TensorRT = 3, TensorRTFullPrecision = 4 };
+// Windows NVIDIA devices, and 5 Linux CUDA. 1 is unassigned.
+enum Backend : uint32_t {
+	CoreAI = 0,
+	CPU = 2,
+	TensorRT = 3,
+	TensorRTFullPrecision = 4,
+	CUDA = 5,
+};
 struct BackendChoice {
 	uint32_t id;
 	const char *locale_key;
